@@ -2191,10 +2191,11 @@
                 const photo = photoParticles[i];
                 const u = (i + 0.5) / total; // Strictly stratified in (0, 1)
 
-                // 1. TREE mode: Golden-angle spiral with cone-balanced vertical distribution
+                // 1. TREE mode: Golden-angle spiral tucked naturally into the tree foliage
                 const t = 0.12 + 0.74 * Math.pow(u, 0.82);
                 const coneRadius = CONFIG.treeMaxRadius * (1 - t);
-                const radius = coneRadius * 1.18 + 0.65;
+                // Sit right along the outer branch layer so one edge embeds into the foliage while face stays clear
+                const radius = coneRadius * 0.98 + 0.22;
                 const angle = i * goldenAngle;
                 const y = (t - 0.5) * CONFIG.treeHeight + 1.0;
 
@@ -2203,9 +2204,14 @@
                     y,
                     Math.sin(angle) * radius
                 );
+                // Use YXZ order so X pitch always leans back along the cone slope after facing radially outward
+                photo.mesh.rotation.order = 'YXZ';
+                photo.treeRot.order = 'YXZ';
+                const radialYaw = Math.atan2(photo.treePos.x, photo.treePos.z);
+                const coneSlopePitch = -0.34; // ~-19.5 deg leaning inward to match tree cone slope
                 photo.treeRot.set(
-                    photo.photoTiltX,
-                    Math.atan2(photo.treePos.x, photo.treePos.z),
+                    coneSlopePitch + photo.photoTiltX,
+                    radialYaw + photo.photoYawOffset,
                     photo.photoTiltZ
                 );
 
@@ -2284,8 +2290,12 @@
                 particles.length,
                 CONFIG.mainParticleCount
             );
-            particle.photoTiltX = (Math.random() - 0.5) * 0.14;
-            particle.photoTiltZ = (Math.random() - 0.5) * 0.14;
+            // Natural hand-tucked angles so each photo slants slightly into the tree branches
+            const yawSign = photoParticles.length % 2 === 0 ? 1 : -1;
+            const rollSign = photoParticles.length % 3 === 0 ? -1 : 1;
+            particle.photoTiltX = (Math.random() - 0.5) * 0.12;
+            particle.photoYawOffset = yawSign * (0.20 + Math.random() * 0.16);
+            particle.photoTiltZ = rollSign * (0.10 + Math.random() * 0.14);
 
             mainGroup.add(photoGroup);
             particles.push(particle);

@@ -1,2 +1,6 @@
 .DS_Store
 Thumbs.db
+
+# Keep local personal photos out of git (keep manifest.json tracked)
+photos/*
+!photos/manifest.json
