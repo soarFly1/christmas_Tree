@@ -470,7 +470,7 @@
                     <span class="gesture-item-tag">SCATTER</span>
                 </div>
                 <div class="gesture-item" data-mode="FOCUS">
-                    <span>👌 捏合 / OK · 抓取正面照片</span>
+                    <span>👌 捏合 / OK · 指哪抓哪 / 切下张</span>
                     <span class="gesture-item-tag">FOCUS</span>
                 </div>
                 <div class="gesture-item" id="btn-fireworks">
@@ -533,6 +533,8 @@
                 detected: false,
                 x: 0, // Normalized [-1, 1] from Landmark 9
                 y: 0, // Normalized [-1, 1] from Landmark 9
+                aimX: 0, // Mirrored screen NDC X [-1, 1] from pinch midpoint
+                aimY: 0, // Screen NDC Y [-1, 1] from pinch midpoint
                 gesture: 'NONE'
             },
             rotationTarget: {
@@ -571,7 +573,12 @@
         let pendingGesture = 'NONE';
         let pendingGestureFrames = 0;
         let lastFireworkTime = -10;
+        let pinchArmed = true;
+        let pinchReleaseFrames = 0;
+        let lastPinchSwitchTime = -10;
         const GESTURE_CONFIRM_FRAMES = 5;
+        const PINCH_RELEASE_FRAMES = 3;
+        const PINCH_SWITCH_COOLDOWN = 0.55;
 
         const raycaster = new THREE.Raycaster();
         const pointerNDC = new THREE.Vector2();
@@ -580,6 +587,7 @@
 
         const particles = [];
         const photoParticles = [];
+        const recentFocusedPhotos = [];
         const clock = new THREE.Clock();
 
         // Reusable vectors/matrices for zero-GC animation loop
@@ -2171,8 +2179,63 @@
         }
 
         // =========================================================================
-        // PHOTO WALL: FRAMED PHOTO CREATION & UPLOAD
+        // PHOTO WALL: FRAMED PHOTO CREATION, EVEN LAYOUT & UPLOAD
         // =========================================================================
+        function layoutPhotoParticles(snapAll = false) {
+            const total = photoParticles.length;
+            if (total === 0) return;
+
+            const goldenAngle = Math.PI * (3 - Math.sqrt(5)); // ~137.508 deg for even spiral spread
+
+            for (let i = 0; i < total; i++) {
+                const photo = photoParticles[i];
+                const u = (i + 0.5) / total; // Strictly stratified in (0, 1)
+
+                // 1. TREE mode: Golden-angle spiral with cone-balanced vertical distribution
+                const t = 0.12 + 0.74 * Math.pow(u, 0.82);
+                const coneRadius = CONFIG.treeMaxRadius * (1 - t);
+                const radius = coneRadius * 1.18 + 0.65;
+                const angle = i * goldenAngle;
+                const y = (t - 0.5) * CONFIG.treeHeight + 1.0;
+
+                photo.treePos.set(
+                    Math.cos(angle) * radius,
+                    y,
+                    Math.sin(angle) * radius
+                );
+                photo.treeRot.set(
+                    photo.photoTiltX,
+                    Math.atan2(photo.treePos.x, photo.treePos.z),
+                    photo.photoTiltZ
+                );
+
+                // 2. SCATTER mode: Uniform Fibonacci sphere so no single photo dominates by radius
+                const fibY = 1 - 2 * u;
+                const radial = Math.sqrt(Math.max(0, 1 - fibY * fibY));
+                const fibTheta = i * goldenAngle;
+                const scatterR = 13.5 + ((i % 3) - 1) * 1.8;
+
+                photo.scatterPos.set(
+                    Math.cos(fibTheta) * radial * scatterR,
+                    fibY * scatterR * 0.82 + 1.5,
+                    Math.sin(fibTheta) * radial * scatterR
+                );
+
+                // 3. FOCUS background positions: Even 3D halo around the focused hero photo
+                const bgR = 20 + (i % 3) * 3.0;
+                photo.focusBgPos.set(
+                    Math.cos(fibTheta) * radial * bgR,
+                    fibY * bgR * 0.75 + 1.5,
+                    Math.sin(fibTheta) * radial * bgR - 8
+                );
+
+                if (snapAll && STATE.mode === 'TREE') {
+                    photo.mesh.position.copy(photo.treePos);
+                    photo.mesh.rotation.copy(photo.treeRot);
+                }
+            }
+        }
+
         function addPhotoToScene(texture) {
             const photoGroup = new THREE.Group();
 
@@ -2221,22 +2284,25 @@
                 particles.length,
                 CONFIG.mainParticleCount
             );
-
-            // Hang photo cleanly on the outer silhouette of the tree so it is never buried
-            const outerScale = 1.28;
-            particle.treePos.x *= outerScale;
-            particle.treePos.z *= outerScale;
-            particle.treeRot.y = Math.atan2(particle.treePos.x, particle.treePos.z);
-            particle.mesh.position.copy(particle.treePos);
-            particle.mesh.rotation.copy(particle.treeRot);
+            particle.photoTiltX = (Math.random() - 0.5) * 0.14;
+            particle.photoTiltZ = (Math.random() - 0.5) * 0.14;
 
             mainGroup.add(photoGroup);
             particles.push(particle);
             photoParticles.push(particle);
 
+            // Evenly re-distribute all photos on the tree & scatter sphere to prevent clumping
+            layoutPhotoParticles(STATE.time < 1.5);
+            particle.mesh.position.copy(
+                STATE.mode === 'SCATTER' ? particle.scatterPos : particle.treePos
+            );
+            particle.mesh.rotation.copy(particle.treeRot);
+
             // If already in FOCUS mode, showcase the newly added photo immediately
             if (STATE.mode === 'FOCUS') {
                 STATE.focusTarget = particle;
+                recordFocusedPhoto(particle);
+                updateGestureHUD();
             }
         }
 
@@ -2263,11 +2329,14 @@
                 fileInput.value = '';
             });
 
-            // Allow clicking items in the right-side gesture panel to switch modes
+            // Allow clicking items in the right-side gesture panel to switch modes (clicking FOCUS again cycles next photo)
             document.querySelectorAll('#gesture-panel .gesture-item[data-mode]').forEach((el) => {
                 el.addEventListener('click', () => {
                     closeLoveLetter();
-                    setMode(el.dataset.mode);
+                    setMode(el.dataset.mode, {
+                        forceNext: el.dataset.mode === 'FOCUS',
+                        useHandAim: false
+                    });
                 });
             });
 
@@ -2350,7 +2419,7 @@
                     setMode('SCATTER');
                 } else if (e.key === '3') {
                     closeLoveLetter();
-                    setMode('FOCUS');
+                    setMode('FOCUS', { forceNext: true, useHandAim: false });
                 } else if (e.key === '4') {
                     if (fireworkSystem) fireworkSystem.launchAroundPooh();
                 } else if (e.key === '5') {
@@ -2399,16 +2468,23 @@
                 if (text && statusMessage) text.textContent = statusMessage;
             }
 
+            const focusIndex = STATE.focusTarget ? photoParticles.indexOf(STATE.focusTarget) : -1;
+            const focusSuffix = (STATE.mode === 'FOCUS' && focusIndex !== -1 && photoParticles.length > 0)
+                ? ` (${focusIndex + 1}/${photoParticles.length})`
+                : '';
+
             const gestureLabelMap = {
                 NONE: STATE.hand.detected ? '移动手掌 (旋转)' : '未检测到手',
                 FIST: '✊ 握拳 (FIST)',
                 OPEN_HAND: '🖐️ 张开 (OPEN)',
-                PINCH: '🤏 捏合 (PINCH)',
+                PINCH: `🤏 捏合${focusSuffix || ' (PINCH)'}`,
                 PEACE: '✌️ 剪刀手 (烟花)',
                 TWO_HAND_HEART: '🫶 双手比心 (送信)'
             };
 
-            const nextGestureText = gestureLabelMap[STATE.hand.gesture] || '等待识别';
+            const nextGestureText = (STATE.mode === 'FOCUS' && STATE.hand.gesture === 'NONE' && focusSuffix)
+                ? `🖼️ 照片聚焦${focusSuffix}`
+                : (gestureLabelMap[STATE.hand.gesture] || '等待识别');
             if (nextGestureText !== lastDisplayedGesture) {
                 lastDisplayedGesture = nextGestureText;
                 const el = document.getElementById('current-gesture-text');
@@ -2423,26 +2499,87 @@
             }
         }
 
-        function pickClosestPhotoToCamera() {
-            if (photoParticles.length === 0) return null;
-            mainGroup.updateMatrixWorld(true);
-
-            let closest = photoParticles[0];
-            let minDistSq = Infinity;
-            const worldPos = new THREE.Vector3();
-
-            for (const photo of photoParticles) {
-                photo.mesh.getWorldPosition(worldPos);
-                const distSq = worldPos.distanceToSquared(camera.position);
-                if (distSq < minDistSq) {
-                    minDistSq = distSq;
-                    closest = photo;
-                }
-            }
-            return closest;
+        function getPhotoCooldownLimit() {
+            const n = photoParticles.length;
+            if (n <= 1) return 0;
+            return Math.min(n - 1, Math.max(1, Math.ceil(n * 0.65)));
         }
 
-        function setMode(nextMode) {
+        function recordFocusedPhoto(photo) {
+            if (!photo) return;
+            const idx = recentFocusedPhotos.indexOf(photo);
+            if (idx !== -1) recentFocusedPhotos.splice(idx, 1);
+            recentFocusedPhotos.push(photo);
+
+            const limit = getPhotoCooldownLimit();
+            while (recentFocusedPhotos.length > limit) {
+                recentFocusedPhotos.shift();
+            }
+        }
+
+        function pickFocusPhoto(useHandAim = false) {
+            if (photoParticles.length === 0) return null;
+            if (photoParticles.length === 1) {
+                recordFocusedPhoto(photoParticles[0]);
+                return photoParticles[0];
+            }
+
+            mainGroup.updateMatrixWorld(true);
+            camera.updateMatrixWorld(true);
+
+            // Screen NDC aim point: pinch position when triggered by hand, else screen center (0, 0)
+            const aimX = (useHandAim && STATE.hand.detected) ? STATE.hand.aimX : 0;
+            const aimY = (useHandAim && STATE.hand.detected) ? STATE.hand.aimY : 0;
+
+            const cooldownLimit = getPhotoCooldownLimit();
+            while (recentFocusedPhotos.length > cooldownLimit) {
+                recentFocusedPhotos.shift();
+            }
+
+            // Exclude currently displayed photo; prefer photos not on cooldown
+            const nonCurrent = photoParticles.filter((p) => p !== STATE.focusTarget);
+            const freshPool = nonCurrent.filter((p) => !recentFocusedPhotos.includes(p));
+            const candidates = freshPool.length > 0 ? freshPool : nonCurrent;
+
+            let bestPhoto = candidates[0];
+            let bestScore = Infinity;
+            const worldPos = new THREE.Vector3();
+            const viewPos = new THREE.Vector3();
+            const ndcPos = new THREE.Vector3();
+
+            for (const photo of candidates) {
+                photo.mesh.getWorldPosition(worldPos);
+
+                // 2D screen-space distance to hand aim / screen center
+                ndcPos.copy(worldPos).project(camera);
+                const screenDist = Math.hypot(ndcPos.x - aimX, ndcPos.y - aimY);
+
+                // Mild front-hemisphere preference without letting bottom cone photos monopolize selection
+                viewPos.copy(worldPos).applyMatrix4(camera.matrixWorldInverse);
+                const camDepth = -viewPos.z;
+                const depthBias = Math.max(0, (camDepth - 36) / 30) * 0.38;
+
+                // Small recency tie-breaker if falling back to cooled candidates
+                const recentIdx = recentFocusedPhotos.indexOf(photo);
+                const recencyPenalty = recentIdx === -1 ? 0 : (recentIdx + 1) * 0.25;
+
+                // Avoid picking off-screen or behind-camera photos
+                const offscreenPenalty = (ndcPos.z > 1 || Math.abs(ndcPos.x) > 1.25 || Math.abs(ndcPos.y) > 1.25) ? 1.5 : 0;
+
+                const score = screenDist + depthBias + recencyPenalty + offscreenPenalty;
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestPhoto = photo;
+                }
+            }
+
+            recordFocusedPhoto(bestPhoto);
+            return bestPhoto;
+        }
+
+        function setMode(nextMode, options = {}) {
+            const { forceNext = false, useHandAim = false } = options;
+
             if (nextMode === 'FOCUS' && photoParticles.length === 0) {
                 const el = document.getElementById('current-gesture-text');
                 if (el) {
@@ -2451,12 +2588,11 @@
                 }
                 return;
             }
-            if (STATE.mode === nextMode) return;
+            if (STATE.mode === nextMode && !(nextMode === 'FOCUS' && forceNext)) return;
             STATE.mode = nextMode;
 
             if (nextMode === 'FOCUS' && photoParticles.length > 0) {
-                // Grab the photo currently closest to the screen/camera!
-                STATE.focusTarget = pickClosestPhotoToCamera();
+                STATE.focusTarget = pickFocusPhoto(useHandAim);
             } else if (nextMode !== 'FOCUS') {
                 STATE.focusTarget = null;
             }
@@ -2658,6 +2794,33 @@
                 }
             }
 
+            // Update hand palm & pinch aim coordinates BEFORE gesture dispatch so point-and-grab uses current frame
+            const palmCenter = landmarks[9];
+            const normX = (palmCenter.x - 0.5) * 2; // [-1, 1]
+            const normY = (palmCenter.y - 0.5) * 2; // [-1, 1]
+            const pinchMidX = (landmarks[4].x + landmarks[8].x) * 0.5;
+            const pinchMidY = (landmarks[4].y + landmarks[8].y) * 0.5;
+
+            STATE.hand.detected = true;
+            STATE.hand.x = normX;
+            STATE.hand.y = normY;
+            STATE.hand.aimX = THREE.MathUtils.clamp(-(pinchMidX - 0.5) * 2, -0.9, 0.9);
+            STATE.hand.aimY = THREE.MathUtils.clamp(-(pinchMidY - 0.5) * 2, -0.85, 0.85);
+
+            // Mirror X for intuitive control
+            STATE.rotationTarget.y = -normX * Math.PI * 1.1;
+            STATE.rotationTarget.x = normY * Math.PI * 0.45;
+
+            // Track pinch release so releasing thumb+index and pinching again switches to the next photo directly
+            if (detectedGesture !== 'PINCH') {
+                pinchReleaseFrames++;
+                if (pinchReleaseFrames >= PINCH_RELEASE_FRAMES) {
+                    pinchArmed = true;
+                }
+            } else {
+                pinchReleaseFrames = 0;
+            }
+
             // Require consecutive frames of the same gesture to prevent phantom/noise triggers
             if (detectedGesture === pendingGesture) {
                 pendingGestureFrames++;
@@ -2678,7 +2841,16 @@
                     }
                 } else if (detectedGesture === 'PINCH') {
                     closeLoveLetter();
-                    setMode('FOCUS');
+                    if (STATE.mode !== 'FOCUS') {
+                        pinchArmed = false;
+                        lastPinchSwitchTime = STATE.time;
+                        setMode('FOCUS', { forceNext: true, useHandAim: true });
+                    } else if (pinchArmed && STATE.time - lastPinchSwitchTime > PINCH_SWITCH_COOLDOWN) {
+                        // Already in FOCUS: releasing pinch and pinching again grabs the next photo!
+                        pinchArmed = false;
+                        lastPinchSwitchTime = STATE.time;
+                        setMode('FOCUS', { forceNext: true, useHandAim: true });
+                    }
                 } else if (detectedGesture === 'FIST') {
                     closeLoveLetter();
                     setMode('TREE');
@@ -2687,19 +2859,6 @@
                     setMode('SCATTER');
                 }
             }
-
-            // Map Palm Center (Landmark 9) normalized X/Y to mainGroup rotation.y and rotation.x
-            const palmCenter = landmarks[9];
-            const normX = (palmCenter.x - 0.5) * 2; // [-1, 1]
-            const normY = (palmCenter.y - 0.5) * 2; // [-1, 1]
-
-            STATE.hand.detected = true;
-            STATE.hand.x = normX;
-            STATE.hand.y = normY;
-
-            // Mirror X for intuitive control
-            STATE.rotationTarget.y = -normX * Math.PI * 1.1;
-            STATE.rotationTarget.x = normY * Math.PI * 0.45;
 
             updateGestureHUD();
         }
@@ -2783,6 +2942,8 @@
                         drawPreviewFrame(video, null);
                         pendingGesture = 'NONE';
                         pendingGestureFrames = 0;
+                        pinchArmed = true;
+                        pinchReleaseFrames = 0;
                         if (STATE.hand.detected || STATE.hand.gesture !== 'NONE') {
                             STATE.hand.detected = false;
                             STATE.hand.gesture = 'NONE';
